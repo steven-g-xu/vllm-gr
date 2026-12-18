@@ -108,7 +108,7 @@ def _rank_final_beams_kernel(
     reasons,
     ranking_scores,
     CAPACITY: tl.constexpr,
-    PROMPT_LENGTH: tl.constexpr,
+    PROMPT_LENGTH,  # runtime arg: a constexpr here JIT-compiled one kernel per distinct prompt length
     MAX_TOKENS: tl.constexpr,
     LENGTH_PENALTY: tl.constexpr,
     BLOCK: tl.constexpr,
