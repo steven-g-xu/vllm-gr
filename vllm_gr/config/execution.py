@@ -55,11 +55,21 @@ def validate_gr_execution_runtime(config: Any) -> None:
         if getattr(config, name, None) is not None:
             raise ValueError(f"Asynchronous scheduling does not support {name}")
     model = getattr(config, "model_config", None)
-    if any(
-        getattr(model, name, False)
-        for name in ("is_encoder_decoder", "is_hybrid", "is_multimodal_model")
-    ):
-        raise ValueError("Asynchronous scheduling requires a uniform text decoder model")
+    if any(getattr(model, name, False) for name in ("is_encoder_decoder", "is_multimodal_model")):
+        raise ValueError("Asynchronous scheduling requires a text decoder model")
+    if getattr(model, "is_hybrid", False):
+        # Hybrid (Gated DeltaNet + attention) models run Beam Decode by replaying
+        # each beam's suffix from ONE prompt-end recurrent state per request
+        # (gdn_replay). A cached prompt-end state would be a different object per
+        # prefix, which the replay design does not plan for: reject, do not guess.
+        cache = getattr(config, "cache_config", None)
+        if getattr(cache, "enable_prefix_caching", False):
+            raise ValueError(
+                "Beam search on hybrid models requires enable_prefix_caching=False "
+                "(recurrent prompt state is not prefix-cacheable)"
+            )
+        if getattr(cache, "mamba_cache_mode", "none") != "none":
+            raise ValueError("Beam search on hybrid models requires mamba_cache_mode='none'")
     dtype = getattr(model, "dtype", None)
     if dtype is not None and str(dtype) not in ("torch.float16", "torch.bfloat16"):
         raise ValueError("Asynchronous scheduling requires FP16 or BF16")

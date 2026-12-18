@@ -18,6 +18,7 @@ from vllm_gr.config.models import (
     deployment_for,
 )
 from vllm_gr.v1.worker.cudagraph_capture import is_recoverable_capture_error
+from vllm_gr.v1.worker.hybrid import attention_group_index
 
 logger = init_logger(__name__)
 
@@ -104,7 +105,7 @@ def _get_block_table_cols(runner: Any) -> int | None:
     if not groups:
         return None
     try:
-        block_size = groups[0].kv_cache_spec.block_size
+        block_size = groups[attention_group_index(kv_cache_config)].kv_cache_spec.block_size
     except Exception:  # noqa: BLE001
         return None
     if not block_size:
@@ -120,7 +121,12 @@ def is_npu_platform() -> bool:
 
 
 def is_prefill_graph_enabled(runner: Any = None) -> bool:
-    return deployment_for(getattr(runner, "vllm_config", None)).prefill_graph_enabled
+    config = getattr(runner, "vllm_config", None)
+    # Gated DeltaNet only supports decode-only FULL CUDA graph capture, so a
+    # hybrid model's Prefill always runs through the native (eager/piecewise) path.
+    if getattr(getattr(config, "model_config", None), "is_hybrid", False):
+        return False
+    return deployment_for(config).prefill_graph_enabled
 
 
 def is_prefill_phase_batch(runner: Any, scheduler_output: Any) -> bool:
