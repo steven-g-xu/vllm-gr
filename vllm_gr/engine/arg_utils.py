@@ -90,6 +90,30 @@ def _explicit_native_backends(args: object) -> list[str]:
     return names
 
 
+def _disable_prefix_caching_for_hybrid(args: EngineArgs) -> None:
+    """Turn prefix caching off for hybrid recurrent models in GR beam mode.
+
+    vLLM's Mamba-style prefix caching needs chunked prefill, which GR forbids,
+    and the replay design keeps exactly one prompt-end state per request, so
+    recurrent state is not prefix-cacheable here. Serving frontends default
+    ``enable_prefix_caching`` to True, so an enabled setting is overridden (with a
+    warning) rather than failing startup with an obscure vLLM assertion; the
+    attention-only prefix hit is lost.
+    """
+    if getattr(args, "enable_prefix_caching", None) is False:
+        return
+    try:
+        hybrid = bool(args.create_model_config().is_hybrid)
+    except Exception:  # noqa: BLE001 - model config errors surface in native creation
+        return
+    if hybrid:
+        args.enable_prefix_caching = False
+        logger.warning(
+            "Hybrid recurrent model: prefix caching is disabled for GR beam search "
+            "(recurrent state cannot be prefix-cached)."
+        )
+
+
 def create_engine_config(self, usage_context=None, headless=False):
     requested_backend = getattr(self, "attention_backend", None)
     if requested_backend is None:
@@ -142,6 +166,8 @@ def create_engine_config(self, usage_context=None, headless=False):
     )
     if needs_worker and getattr(native_args, "worker_cls", None) in (None, "auto"):
         native_args.worker_cls = service.get_gr_worker_cls()
+    if effective_gr_config.beam_max_width is not None:
+        _disable_prefix_caching_for_hybrid(native_args)
     config = origin_create_engine_config(native_args, usage_context, headless)
     worker_decision = _beam_worker_decision_default(
         service,

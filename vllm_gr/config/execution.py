@@ -58,20 +58,50 @@ def validate_gr_execution_runtime(config: Any) -> None:
     if any(getattr(model, name, False) for name in ("is_encoder_decoder", "is_multimodal_model")):
         raise ValueError("Asynchronous scheduling requires a text decoder model")
     if getattr(model, "is_hybrid", False):
-        # Hybrid (Gated DeltaNet + attention) models run Beam Decode by replaying
-        # each beam's suffix from ONE prompt-end recurrent state per request
-        # (gdn_replay). A cached prompt-end state would be a different object per
-        # prefix, which the replay design does not plan for: reject, do not guess.
-        cache = getattr(config, "cache_config", None)
-        if getattr(cache, "enable_prefix_caching", False):
-            raise ValueError(
-                "Beam search on hybrid models requires enable_prefix_caching=False "
-                "(recurrent prompt state is not prefix-cacheable)"
-            )
-        if getattr(cache, "mamba_cache_mode", "none") != "none":
-            raise ValueError("Beam search on hybrid models requires mamba_cache_mode='none'")
+        validate_hybrid_recurrent_support(config)
     dtype = getattr(model, "dtype", None)
     if dtype is not None and str(dtype) not in ("torch.float16", "torch.bfloat16"):
         raise ValueError("Asynchronous scheduling requires FP16 or BF16")
     if getattr(model, "quantization", None) is not None:
         raise ValueError("Asynchronous scheduling does not support quantization")
+
+
+# Hybrid (attention + recurrent) text decoders the replay-suffix path can run. Each entry is a
+# Hugging Face architecture whose non-attention layers are Qwen-style Gated DeltaNet layers.
+SUPPORTED_HYBRID_ARCHITECTURES = frozenset({"Qwen3_5ForCausalLM"})
+
+
+def validate_hybrid_recurrent_support(config: Any) -> None:
+    """Admit only hybrid models whose recurrent layers the replay kernel implements.
+
+    Everything here is knowable at startup, so reject it at startup instead of at the first
+    Worker session (a Worker exception kills the EngineCore).
+    """
+    model = config.model_config
+    device_type = getattr(getattr(config, "device_config", None), "device_type", "cuda")
+    if device_type not in ("cuda", "rocm", None):
+        raise ValueError(
+            f"Hybrid recurrent beam search is implemented for CUDA only; got device {device_type!r}"
+        )
+    architectures = tuple(getattr(model.hf_config, "architectures", None) or ())
+    if not architectures or not set(architectures) <= SUPPORTED_HYBRID_ARCHITECTURES:
+        raise ValueError(
+            "Asynchronous scheduling supports hybrid models only for "
+            f"{sorted(SUPPORTED_HYBRID_ARCHITECTURES)}; got {list(architectures)}"
+        )
+    # A cached prompt-end state would be a different object per prefix, which the replay design
+    # does not plan for: reject, do not guess.
+    cache = getattr(config, "cache_config", None)
+    if getattr(cache, "enable_prefix_caching", False):
+        raise ValueError(
+            "Beam search on hybrid models requires enable_prefix_caching=False "
+            "(recurrent prompt state is not prefix-cacheable)"
+        )
+    if getattr(cache, "mamba_cache_mode", "none") != "none":
+        raise ValueError("Beam search on hybrid models requires mamba_cache_mode='none'")
+    layer_types = set(getattr(model.hf_text_config, "layer_types", None) or ())
+    if layer_types - {"full_attention", "linear_attention"}:
+        raise ValueError(
+            "Asynchronous scheduling supports only full_attention and linear_attention "
+            f"(Gated DeltaNet) layers; got {sorted(layer_types)}"
+        )

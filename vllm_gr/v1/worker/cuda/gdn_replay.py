@@ -420,6 +420,9 @@ def require_replayable_layer(name: str, layer: Any) -> None:
         raise ValueError(f"persistent GR cannot replay recurrent layer {name}: {type(layer)}")
     if layer.tp_size != 1:
         raise ValueError("persistent GR GDN replay requires tensor parallel size 1")
+    if getattr(getattr(layer, "conv1d", None), "bias", None) is not None:
+        # The replay kernel implements a bias-free causal conv; a bias would be dropped silently.
+        raise ValueError(f"persistent GR GDN replay does not support a conv bias ({name})")
     if layer.head_k_dim != triton.next_power_of_2(layer.head_k_dim):
         raise ValueError("persistent GR GDN replay requires a power-of-two key head dim")
 

@@ -192,19 +192,34 @@ def _prefill_token_budget(scheduler: Any) -> int:
     return input_budget if scheduled_budget is None else min(input_budget, scheduled_budget)
 
 
+def _uses_dynamic_beam_geometry(params: Any) -> bool:
+    """Same predicate as ``gpu_dynamic_beam.uses_dynamic_beam`` without importing Worker code."""
+    widths = getattr(params, "dynamic_beam_widths", None)
+    return getattr(params, "per_parent_beam_widths", None) is not None or (
+        widths is not None and any(w != params.beam_width for w in widths)
+    )
+
+
 def _first_prefill_cache_pins(
     scheduler: Any, owner: GRSessionState, cache: UserKVCache | None
 ) -> tuple[KVCacheBlock, ...] | None:
     """Reject a batch that cannot fit, or return None while resources are busy."""
     manager = scheduler.kv_cache_manager
-    try:
-        attention = attention_group_index(manager.kv_cache_config)
-    except ValueError as error:
-        raise GRAdmissionError(str(error)) from error
-    # Hybrid models add one recurrent-state block per request and state group.
-    state_blocks = len(state_group_indices(manager.kv_cache_config))
+    kv_cache_config = getattr(manager, "kv_cache_config", None)
+    if kv_cache_config is None:
+        # A manager without a KV cache config (scheduler test doubles): the single native group.
+        if manager.num_kv_cache_groups != 1:
+            raise GRAdmissionError("Beam scheduling requires exactly one native KV cache group")
+        attention, state_blocks, block_size = 0, 0, scheduler.block_size
+    else:
+        try:
+            attention = attention_group_index(kv_cache_config)
+        except ValueError as error:
+            raise GRAdmissionError(str(error)) from error
+        # Hybrid models add one recurrent-state block per request and state group.
+        state_blocks = len(state_group_indices(kv_cache_config))
+        block_size = attention_block_size(kv_cache_config)
     pool = manager.block_pool
-    block_size = attention_block_size(manager.kv_cache_config)
     running_ids = {request.request_id for request in scheduler.running}
     holding_ids = running_ids | {request.request_id for request in scheduler.kv_holding_waiting}
     pin_blocks: dict[int, KVCacheBlock] = {}
@@ -613,6 +628,16 @@ def _prepare_gr_session(scheduler: Any, request: BeamBatchRequest) -> GRSessionS
     )
     if duplicate_ids:
         raise GRAdmissionError(f"GR request already belongs to a session: {duplicate_ids[0]}")
+    manager_config = getattr(getattr(scheduler, "kv_cache_manager", None), "kv_cache_config", None)
+    if (
+        manager_config is not None
+        and state_group_indices(manager_config)
+        and _uses_dynamic_beam_geometry(request.beam_params)
+    ):
+        # The replay history and ancestry are laid out for one fixed width. Rejecting this in the
+        # Worker kills the EngineCore (eager) or silently scores wrong beams (graph mode), so refuse
+        # it at admission.
+        raise GRAdmissionError("hybrid recurrent models do not support dynamic beam widths")
     capacity = getattr(scheduler, "_gr_execution_capacity", None)
     if capacity is None:
         from vllm_gr.config import GRConfig
@@ -806,8 +831,9 @@ def attach_gr_stage_metadata(
         lease_groups: list[tuple[Any, ...]] = []
         block_rows: list[tuple[int, ...]] = []
         state_rows: list[tuple[int, ...]] = []
-        state_groups = state_group_indices(manager.kv_cache_config)
-        attention = attention_group_index(manager.kv_cache_config) if state_groups else 0
+        manager_config = getattr(manager, "kv_cache_config", None)
+        state_groups = state_group_indices(manager_config) if manager_config is not None else ()
+        attention = attention_group_index(manager_config) if state_groups else 0
         for request_id in request_ids:
             kv = manager.get_blocks(request_id)
             for group in kv.blocks:

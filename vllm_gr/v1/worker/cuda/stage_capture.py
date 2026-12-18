@@ -67,6 +67,14 @@ def _capture_batches(
     return failures
 
 
+def _null_state_blocks(worker: Any, batch_size: int) -> tuple[tuple[int, ...], ...] | None:
+    """Null-block recurrent-state table for capture (hybrid models only)."""
+    kv_cache_config = getattr(worker, "kv_cache_config", None)
+    if kv_cache_config is None or not state_group_indices(kv_cache_config):
+        return None
+    return ((0,) * len(kv_cache_config.kv_cache_groups),) * batch_size
+
+
 def _capture_batch(
     worker: Any,
     batch_size: int,
@@ -133,11 +141,7 @@ def _capture_batch(
                 output_device_state=GRDeviceStateRef(name, 1),
                 kv_blocks=((0,),) * batch_size,
                 # Hybrid models: the null block is also a safe recurrent-state capture target.
-                state_blocks=(
-                    ((0,) * len(worker.kv_cache_config.kv_cache_groups),) * batch_size
-                    if state_group_indices(worker.kv_cache_config)
-                    else None
-                ),
+                state_blocks=_null_state_blocks(worker, batch_size),
             )
             owner.prepared = owner.prepare_cpu(decode, 0)
             owner._bind_attention(decode)
