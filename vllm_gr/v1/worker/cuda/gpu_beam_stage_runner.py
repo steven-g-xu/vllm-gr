@@ -99,6 +99,7 @@ from vllm_gr.v1.worker.cuda.head_projection import (
     projection_accepts,
     worker_slice_workspace,
 )
+from vllm_gr.v1.worker.hybrid import attention_block_size, state_group_indices
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
 METADATA_ABI = 1
@@ -506,6 +507,7 @@ class GPUBeamStageRunner:
         self.dynamic: Any = None
         self.unconstrained_topk_scratch: UnconstrainedTopKScratch | None = None
         self.inputs: GRInputBuffers | None = None
+        self.replay: Any = None  # GDNReplayRuntime for hybrid models
         self.prepared: PreparedGRInputs | None = None
         self.final_output: GPUBeamFinalOutput
         self.metadata: Any = None
@@ -672,14 +674,11 @@ class GPUBeamStageRunner:
         worker = self.worker
         if self.dynamic is not None:
             self.dynamic.activate(BeamBatchExecutionView.from_stage_metadata(m).input_width)
-        groups = worker.kv_cache_config.kv_cache_groups
-        if len(groups) != 1:
-            raise RuntimeError("Asynchronous scheduling requires one uniform KV cache group")
         if self.inputs is None:
             self.inputs = GRInputBuffers(
                 self.beam.state.beam_width,
                 worker.model_config.max_model_len,
-                groups[0].kv_cache_spec.block_size,
+                attention_block_size(worker.kv_cache_config),
                 self.beam.state.device,
                 max_batch=len(self.bindings),
             )
@@ -728,7 +727,20 @@ class GPUBeamStageRunner:
         names = tuple(
             name for group in worker.kv_cache_config.kv_cache_groups for name in group.layer_names
         )
-        self.attention = dict.fromkeys(names, self.metadata)
+        state_groups = state_group_indices(worker.kv_cache_config)
+        if state_groups:
+            from vllm_gr.v1.worker.cuda.gdn_replay import GDNReplayRuntime
+
+            replay = getattr(worker, "_gr_gdn_replay", None)
+            if replay is None:
+                replay = worker._gr_gdn_replay = GDNReplayRuntime(self, state_groups)
+            self.replay = replay
+            self.attention = dict.fromkeys(
+                (n for n in names if n not in replay.layer_names), self.metadata
+            )
+            self.attention.update(replay.bind(self, m))
+        else:
+            self.attention = dict.fromkeys(names, self.metadata)
         self.slot_mappings = dict.fromkeys(names, self.slots)
 
     def prepare_decode(self, entry: BeamDispatchEntry) -> None:
@@ -1302,19 +1314,27 @@ def get_stage_runner(
         )
     if (
         worker.model_config.is_encoder_decoder
-        or worker.model_config.is_hybrid
         or worker.supports_mm_inputs
         or getattr(worker, "lora_config", None) is not None
         or getattr(worker.vllm_config, "kv_transfer_config", None) is not None
     ):
         raise ValueError("persistent GR requires a text decoder without LoRA or KV transfer")
-    if len(worker.kv_cache_config.kv_cache_groups) != 1:
-        raise ValueError("persistent GR requires one uniform KV group")
     from vllm_gr.v1.attention.backends.beam_attn import BeamAttentionImpl
+    from vllm_gr.v1.worker.hybrid import attention_group_index, state_group_indices
 
+    kv_groups = worker.kv_cache_config.kv_cache_groups
+    state_groups = state_group_indices(worker.kv_cache_config)
+    if not state_groups and len(kv_groups) != 1:
+        raise ValueError("persistent GR requires one uniform KV group")
+    attention_group_index(worker.kv_cache_config)  # exactly one attention group
     layers = worker.compilation_config.static_forward_context
-    for group in worker.kv_cache_config.kv_cache_groups:
+    for group_index, group in enumerate(kv_groups):
         for name in group.layer_names:
+            if group_index in state_groups:
+                from vllm_gr.v1.worker.cuda.gdn_replay import require_replayable_layer
+
+                require_replayable_layer(name, layers.get(name))
+                continue
             impl = getattr(layers.get(name), "impl", None)
             if not isinstance(impl, BeamAttentionImpl):
                 raise ValueError(  # noqa: TRY004

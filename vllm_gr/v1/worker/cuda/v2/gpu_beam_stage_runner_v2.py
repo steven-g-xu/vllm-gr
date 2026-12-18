@@ -44,6 +44,7 @@ from vllm_gr.v1.worker.cuda.gpu_beam_stage_runner import (
 )
 from vllm_gr.v1.worker.cuda.gpu_stage_hooks import CudaStageHooks
 from vllm_gr.v1.worker.cuda.v2.gpu_model_runner_v2_resources import get_v2_runtime
+from vllm_gr.v1.worker.hybrid import attention_block_size
 from vllm_gr.v1.worker.sliced_logits_patch import gr_vocab_slice
 
 logger = init_logger(__name__)
@@ -63,7 +64,7 @@ class CudaStageHooksV2(CudaStageHooks):
         )
 
         worker, beam = self.worker, owner.beam
-        block_size = worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size
+        block_size = attention_block_size(worker.kv_cache_config)
         runtime = get_v2_runtime(worker)
         inputs = runtime.inputs
         if inputs is None:

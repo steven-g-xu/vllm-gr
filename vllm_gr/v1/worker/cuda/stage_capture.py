@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import torch
 
 from vllm_gr.logger import init_logger
+from vllm_gr.v1.worker.hybrid import state_group_indices
 from vllm_gr.v1.beam.batch_contracts import (
     BeamBatchParams,
     BeamOutputOptions,
@@ -131,6 +132,12 @@ def _capture_batch(
                 input_device_state=GRDeviceStateRef(name, 0),
                 output_device_state=GRDeviceStateRef(name, 1),
                 kv_blocks=((0,),) * batch_size,
+                # Hybrid models: the null block is also a safe recurrent-state capture target.
+                state_blocks=(
+                    ((0,) * len(worker.kv_cache_config.kv_cache_groups),) * batch_size
+                    if state_group_indices(worker.kv_cache_config)
+                    else None
+                ),
             )
             owner.prepared = owner.prepare_cpu(decode, 0)
             owner._bind_attention(decode)

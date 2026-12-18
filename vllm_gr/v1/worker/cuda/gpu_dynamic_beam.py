@@ -14,6 +14,7 @@ import torch
 from vllm_gr.constraints.backend import ConstraintOutput
 from vllm_gr.v1.beam.dynamic_width import DynamicBeamState, prune_stage_pools
 from vllm_gr.v1.worker.cuda.gr_inputs import GRInputBuffers
+from vllm_gr.v1.worker.hybrid import attention_block_size
 
 
 def uses_dynamic_beam(params: Any) -> bool:
@@ -55,7 +56,7 @@ class GPUDynamicBeam:
                 "inputs": GRInputBuffers(
                     width,
                     worker.model_config.max_model_len,
-                    worker.kv_cache_config.kv_cache_groups[0].kv_cache_spec.block_size,
+                    attention_block_size(worker.kv_cache_config),
                     device,
                     max_batch=batch,
                 ),
