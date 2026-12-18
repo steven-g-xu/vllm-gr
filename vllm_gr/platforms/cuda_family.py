@@ -28,6 +28,14 @@ SUPPORTS_UNCONSTRAINED = True
 SUPPORTS_DYNAMIC_WIDTH = True
 
 
+# Qwen3 and the Qwen3.5 hybrid (Gated DeltaNet) text decoder share the vocabulary
+# projection requirement: a BF16 head loses ~2.5pp recall@20 on SID decoding.
+_FP32_HEAD_MODEL_TYPES = ("qwen3", "qwen3_5", "qwen3_5_text")
+# Qwen3.5 runs without torch.compile (eager + breakable CUDA graphs), so its
+# FP32 head cannot be gated on the inductor compile mode.
+_NO_COMPILE_HEAD_MODEL_TYPES = ("qwen3_5", "qwen3_5_text")
+
+
 def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") -> None:
     """Validate and finalize GR settings that CUDA-placement platforms share."""
     from vllm_gr.config import ConstraintMode, GRAttentionBackend, GRConfig
@@ -43,10 +51,18 @@ def check_and_update_gr_config(config: VllmConfig, platform_name: str = "CUDA") 
     compilation = config.compilation_config
     model = config.model_config
     if (
+        getattr(getattr(model, "hf_text_config", None), "model_type", None)
+        in _NO_COMPILE_HEAD_MODEL_TYPES
+        and model.dtype == torch.bfloat16
+        and model.quantization is None
+        and getattr(model.hf_config, "head_dtype", None) is None
+    ):
+        model.hf_config.head_dtype = "float32"
+    if (
         compilation.mode is CompilationMode.VLLM_COMPILE
         and compilation.backend == "inductor"
         and model.dtype == torch.bfloat16
-        and model.hf_text_config.model_type == "qwen3"
+        and model.hf_text_config.model_type in _FP32_HEAD_MODEL_TYPES
         and model.quantization is None
     ):
         if gr.constraint_config.mode is ConstraintMode.TABLE:

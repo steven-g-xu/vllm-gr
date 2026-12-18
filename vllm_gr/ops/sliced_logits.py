@@ -100,7 +100,16 @@ def uses_direct_qwen_logits(model: Any) -> bool:
     from vllm.model_executor.models.qwen2 import Qwen2ForCausalLM
     from vllm.model_executor.models.qwen3 import Qwen3ForCausalLM
 
-    return compute_logits in (Qwen2ForCausalLM.compute_logits, Qwen3ForCausalLM.compute_logits)
+    supported = [Qwen2ForCausalLM.compute_logits, Qwen3ForCausalLM.compute_logits]
+    try:
+        # Qwen3.5 (hybrid Gated DeltaNet) projects through the same
+        # ``logits_processor(lm_head, hidden)`` call as Qwen3.
+        from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLMBase
+
+        supported.append(Qwen3_5ForCausalLMBase.compute_logits)
+    except ImportError:
+        pass
+    return compute_logits in tuple(supported)
 
 
 def _get_sliced_head(
