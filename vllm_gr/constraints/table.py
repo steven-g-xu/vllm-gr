@@ -296,8 +296,10 @@ def _values_increase_within_buckets(
     for start in range(1, values.size, _VALIDATION_CHUNK_SIZE):
         stop = min(values.size, start + _VALIDATION_CHUNK_SIZE)
         invalid = values[start:stop] <= values[start - 1 : stop - 1]
-        boundary_start = int(np.searchsorted(offsets, start, side="left"))
-        boundary_stop = int(np.searchsorted(offsets, stop, side="left"))
+        # Pass dtype-matched scalars: a Python int makes numpy promote (copy) the whole
+        # offsets array to int64 on every call (~60 ms per call on the 360M-row offsets).
+        boundary_start = int(np.searchsorted(offsets, offsets.dtype.type(start), side="left"))
+        boundary_stop = int(np.searchsorted(offsets, offsets.dtype.type(stop), side="left"))
         boundaries = offsets[boundary_start:boundary_stop]
         if boundaries.size:
             invalid[boundaries - start] = False
@@ -349,6 +351,92 @@ def _pair_keys_match(
             expected += base
             if not np.array_equal(expected, pair_keys[start:stop]):
                 return False
+    return True
+
+
+_ROW_CHUNK_SIZE = 4 * 1024 * 1024
+
+
+def _first_token_rows(
+    first: NDArray[np.int32],
+    root_offsets: NDArray[np.int32],
+    start: int,
+    stop: int,
+    first_base: int,
+    stride: int,
+) -> NDArray[np.int64]:
+    """CSR row ``trie_id * stride + (a - base)`` of ``first[start:stop]`` for every root."""
+
+    positions = np.arange(start, stop, dtype=np.int64)
+    trie_ids = np.searchsorted(root_offsets, positions, side="right").astype(np.int64) - 1
+    rows = trie_ids * stride
+    rows += first[start:stop]
+    rows -= first_base
+    return rows
+
+
+def _active_rows_match(
+    first: NDArray[np.int32],
+    root_offsets: NDArray[np.int32],
+    offsets: NDArray[np.int32],
+    first_base: int,
+    stride: int,
+) -> bool:
+    """True iff the positive-degree rows are exactly the first tokens, root by root."""
+
+    cursor = 0
+    row_count = offsets.size - 1
+    for start in range(0, row_count, _ROW_CHUNK_SIZE):
+        stop = min(row_count, start + _ROW_CHUNK_SIZE)
+        degrees = np.subtract(offsets[start + 1 : stop + 1], offsets[start:stop], dtype=np.int64)
+        active = np.flatnonzero(degrees > 0).astype(np.int64, copy=False)
+        active += start
+        count = int(active.size)
+        if cursor + count > first.size:
+            return False
+        expected = _first_token_rows(first, root_offsets, cursor, cursor + count, first_base, stride)
+        if not np.array_equal(expected, active):
+            return False
+        cursor += count
+    return cursor == first.size
+
+
+def _pair_keys_match_all(
+    offsets: NDArray[np.int32],
+    values: NDArray[np.int32],
+    pair_keys: NDArray[np.int64],
+    vocab_size: int,
+    first_base: int,
+    stride: int,
+) -> bool:
+    """Check ``pair_key == (trie_id * V + a) * V + b`` for every prefix1 pair at once.
+
+    Equivalent to checking each root's first tokens (the active-row check proves they are all
+    the rows with positive degree, and rows partition ``values``), but streams over row chunks.
+    """
+
+    row_count = offsets.size - 1
+    for start in range(0, row_count, _ROW_CHUNK_SIZE):
+        stop = min(row_count, start + _ROW_CHUNK_SIZE)
+        begin, end = int(offsets[start]), int(offsets[stop])
+        if end == begin:
+            continue
+        # CSR row of every value in this chunk (the row whose [offsets[r], offsets[r+1]) holds it).
+        rows = np.searchsorted(
+            offsets[start : stop + 1].astype(np.int64, copy=False),
+            np.arange(begin, end, dtype=np.int64),
+            side="right",
+        )
+        rows -= 1
+        rows += start
+        trie_ids, rel = np.divmod(rows, stride)
+        trie_ids *= vocab_size
+        trie_ids += rel
+        trie_ids += first_base
+        trie_ids *= vocab_size
+        trie_ids += values[begin:end]
+        if not np.array_equal(trie_ids, pair_keys[begin:end]):
+            return False
     return True
 
 
@@ -491,21 +579,21 @@ def validate_csr_tables(
         raise ValueError("prefix1_values must be strictly increasing within each bucket")
     if first.size and (int(first.min()) < first_base or int(first.max()) >= first_base + stride):
         raise ValueError("first_token_ids fall outside the first-token row window")
-    for trie_id in range(trie_count):
-        root_first = first[root_offsets[trie_id] : root_offsets[trie_id + 1]]
-        if root_first.size == 0 or not _is_strictly_increasing(root_first):
-            raise ValueError("first_token_ids must be non-empty and strictly increasing per root")
-        root_rows = offsets1[trie_id * stride : (trie_id + 1) * stride + 1]
-        if not _active_tokens_match(root_first - first_base, root_rows):
-            raise ValueError(
-                "first_token_ids must exactly match prefix1_offsets tokens with positive degree"
-            )
-        if not _pair_keys_match(
-            root_first, offsets1, values1, pair_keys, vocab_size, trie_id, first_base, stride
-        ):
-            raise ValueError(
-                "prefix1_pair_keys must equal trie_id * vocab_size**2 + a_id * vocab_size + b_id"
-            )
+    # Per-root checks are vectorised over all roots at once. The previous per-root Python loop
+    # (one numpy call chain per active first token) cost ~7 ms per trie, i.e. ~11 min at 87,796
+    # tries, and ran again on both save and load.
+    if trie_count and not bool(np.all(root_offsets[1:] > root_offsets[:-1])):
+        raise ValueError("first_token_ids must be non-empty and strictly increasing per root")
+    if not _values_increase_within_buckets(first, root_offsets):
+        raise ValueError("first_token_ids must be non-empty and strictly increasing per root")
+    if not _active_rows_match(first, root_offsets, offsets1, first_base, stride):
+        raise ValueError(
+            "first_token_ids must exactly match prefix1_offsets tokens with positive degree"
+        )
+    if not _pair_keys_match_all(offsets1, values1, pair_keys, vocab_size, first_base, stride):
+        raise ValueError(
+            "prefix1_pair_keys must equal trie_id * vocab_size**2 + a_id * vocab_size + b_id"
+        )
     if pair_keys.size > 1 and not _is_strictly_increasing(pair_keys):
         raise ValueError("prefix1_pair_keys must be strictly increasing")
     if (
