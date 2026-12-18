@@ -135,6 +135,9 @@ def _load_artifact_header(data: bytes) -> tuple[dict[str, str], dict[str, object
     expected_keys = _ARTIFACT_METADATA_KEYS
     if metadata.get("format") == MULTI_TRIE_CONSTRAINT_TABLE_FORMAT:
         expected_keys = expected_keys | {"trie_count"}
+        # optional compact first-token window (absent == legacy full-vocab rows)
+        if "first_stride" in metadata:
+            expected_keys = expected_keys | {"first_base", "first_stride"}
     missing = sorted(expected_keys - set(metadata))
     unknown = sorted(set(metadata) - expected_keys)
     if missing or unknown:
@@ -321,6 +324,10 @@ def load_constraint_table_artifact(
                 if metadata["format"] == MULTI_TRIE_CONSTRAINT_TABLE_FORMAT
                 else 1
             ),
+            first_base=(_metadata_int(metadata, "first_base", minimum=0)
+                        if "first_stride" in metadata else 0),
+            first_stride=(_metadata_int(metadata, "first_stride", minimum=1)
+                          if "first_stride" in metadata else 0),
         ),
     )
     validate_constraint_table(table)
@@ -337,6 +344,9 @@ def _build_artifact_header(table: ConstraintTable) -> bytes:
     }
     if table.metadata.format == MULTI_TRIE_CONSTRAINT_TABLE_FORMAT:
         metadata["trie_count"] = str(table.metadata.trie_count)
+        if table.metadata.first_stride:
+            metadata["first_base"] = str(table.metadata.first_base)
+            metadata["first_stride"] = str(table.metadata.first_stride)
     # safetensors.numpy.save currently routes metadata through a hash map, so
     # repeated calls can emit a different JSON-key order and therefore a
     # different whole-file digest. Build the small safetensors header directly

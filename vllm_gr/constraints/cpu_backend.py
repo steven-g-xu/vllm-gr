@@ -76,11 +76,11 @@ class CPUConstraintBackend:
             allowed: list[NDArray[np.int32]] = []
             for index, raw_a in enumerate(prefixes[:, 0]):
                 a = int(raw_a)
-                if not 0 <= a < vocab_size:
+                if not (0 <= a < vocab_size and table.metadata.in_row_window(a)):
                     allowed.append(empty1)
                     continue
                 trie_id = 0 if trie_ids is None else int(trie_ids[index])
-                row = trie_row(trie_id, vocab_size, a)
+                row = table.metadata.row(trie_id, a)
                 begin = int(table.prefix1_offsets[row])
                 end = int(table.prefix1_offsets[row + 1])
                 allowed.append(table.prefix1_values[begin:end])

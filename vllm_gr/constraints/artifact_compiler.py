@@ -73,8 +73,16 @@ class ConstraintTableArtifactCompiler:
         validate_constraint_table(table)
         return table
 
-    def compile_tries(self, documents: Sequence[dict[str, object]]) -> ConstraintTable:
-        """Compile Tries in ID order using the existing single-Trie compiler."""
+    def compile_tries(
+        self,
+        documents: Sequence[dict[str, object]],
+        first_window: tuple[int, int] | None = None,
+    ) -> ConstraintTable:
+        """Compile Tries in ID order using the existing single-Trie compiler.
+
+        ``first_window=(base, stride)`` stores prefix1_offsets rows only for level-0 token ids in
+        [base, base + stride) instead of the whole vocabulary.
+        """
         if not documents:
             raise ValueError("at least one Trie is required")
         if len(documents) * self.vocab_size**2 - 1 > np.iinfo(np.int64).max:
@@ -86,8 +94,23 @@ class ConstraintTableArtifactCompiler:
         max_prefix1_degree = max_prefix2_degree = 0
         # Root offsets plus the two terminal int32 offsets shared by all roots.
         total_bytes = 4 * (len(documents) + 1) + 8
+        fbase, fstride = first_window if first_window is not None else (0, self.vocab_size)
+        if fbase < 0 or fstride < 1 or fbase + fstride > self.vocab_size:
+            raise ValueError("first_window must lie inside the vocabulary")
+        compact = first_window is not None and fstride < self.vocab_size
         for trie_id, document in enumerate(documents):
             arrays, degree1, degree2 = compiler.compile_arrays(document)
+            if compact:
+                if arrays.first_token_ids.size and (
+                    int(arrays.first_token_ids.min()) < fbase
+                    or int(arrays.first_token_ids.max()) >= fbase + fstride
+                ):
+                    raise ValueError(f"trie {trie_id} has a first token outside first_window")
+                arrays = arrays._replace(
+                    prefix1_offsets=arrays.prefix1_offsets[fbase : fbase + fstride + 1].copy()
+                )
+                # rows outside the window have degree 0; the window slice already starts at
+                # arrays.prefix1_offsets[fbase] == 0 and ends at the trie's pair count
             total_bytes += sum(array.nbytes for array in arrays) - 8
             if total_bytes > MAX_CONSTRAINT_TABLE_BYTES:
                 raise ValueError("multi-trie constraint table exceeds the artifact size limit")
@@ -123,6 +146,8 @@ class ConstraintTableArtifactCompiler:
                 max_prefix2_degree=max_prefix2_degree,
                 total_bytes=total_bytes,
                 trie_count=len(roots),
+                first_base=fbase if compact else 0,
+                first_stride=fstride if compact else 0,
             ),
         )
         validate_constraint_table(table)

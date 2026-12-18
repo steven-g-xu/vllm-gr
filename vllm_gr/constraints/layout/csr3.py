@@ -36,9 +36,16 @@ def csr3_table_set(table: ConstraintTable, trie_id: int) -> dict[str, np.ndarray
         return {name: getattr(table, name) for name in CONSTRAINT_TABLE_TENSOR_NAMES}
     vocab = table.metadata.vocab_size
     first_begin, first_end = table.root_offsets[trie_id : trie_id + 2]
-    offsets1 = table.prefix1_offsets[
-        trie_row(trie_id, vocab, 0) : trie_row(trie_id + 1, vocab, 0) + 1
-    ]
+    md = table.metadata
+    stride = md.row_stride
+    window = table.prefix1_offsets[trie_id * stride : (trie_id + 1) * stride + 1]
+    if stride == vocab:
+        offsets1 = window
+    else:  # expand the compact window to the dense per-trie [V + 1] operator ABI
+        offsets1 = np.empty(vocab + 1, dtype=np.int32)
+        offsets1[: md.first_base] = window[0]
+        offsets1[md.first_base : md.first_base + stride + 1] = window
+        offsets1[md.first_base + stride + 1 :] = window[-1]
     begin1, end1 = int(offsets1[0]), int(offsets1[-1])
     root_key = trie_pair_key(trie_id, vocab, 0, 0)
     pair_begin, pair_end = np.searchsorted(
@@ -131,7 +138,9 @@ class Csr3Layout:
         first = rows[:, 0]
         valid = (first >= 0) & (first < vocab)
         safe_first = np.clip(first, 0, max(vocab - 1, 0))
-        row_ids = trie_ids * vocab + safe_first
+        md = self.table.metadata
+        valid = valid & (first >= md.first_base) & (first < md.first_base + md.row_stride)
+        row_ids = trie_ids * md.row_stride + np.clip(first - md.first_base, 0, md.row_stride - 1)
         if step == 1:
             offsets1 = self.table.prefix1_offsets
             counts = offsets1[row_ids + 1].astype(np.int64) - offsets1[row_ids].astype(np.int64)
@@ -142,7 +151,7 @@ class Csr3Layout:
             return np.zeros(count, dtype=np.int64)
         second = rows[:, 1]
         valid = valid & (second >= 0) & (second < vocab)
-        queries = row_ids * vocab + np.clip(second, 0, max(vocab - 1, 0))
+        queries = (trie_ids * vocab + safe_first) * vocab + np.clip(second, 0, max(vocab - 1, 0))
         positions = np.searchsorted(keys, queries)
         in_range = positions < keys.size
         safe_positions = np.clip(positions, 0, keys.size - 1)

@@ -87,7 +87,11 @@ def _lookup_constraint_tokens(
         prefix_valid = (first >= 0) & (first < table_vocab_size)
         safe_first = tl.where(prefix_valid, first, 0)
         if TRIE_COUNT > 1:
-            safe_first = tl.where(prefix_valid, root * table_vocab_size + safe_first, 0)
+            # device ABI: prefix1_offsets = [first_base, first_stride, offsets...]
+            g_base = tl.load(prefix1_offsets).to(tl.int64)
+            g_stride = tl.load(prefix1_offsets + 1).to(tl.int64)
+            prefix_valid = prefix_valid & (first >= g_base) & (first < g_base + g_stride)
+            safe_first = tl.where(prefix_valid, 2 + root * g_stride + (first - g_base), 2)
         begin = tl.load(prefix1_offsets + safe_first).to(tl.int64)
         end = tl.load(prefix1_offsets + safe_first + 1).to(tl.int64)
         degree = tl.where(prefix_valid, end - begin, 0)
@@ -598,8 +602,13 @@ def _validate_inputs(
             raise ValueError("trie_id is outside the constraint table")
     elif trie_count > 1:
         raise ValueError("multi-trie selection requires trie_ids")
-    if prefix1_offsets.numel() != trie_count * table_vocab_size + 1:
-        raise ValueError("prefix1_offsets must contain trie_count * table_vocab_size + 1 entries")
+    if trie_count > 1:
+        # device ABI: 2 header ints + trie_count * row_stride + 1 offsets
+        body = prefix1_offsets.numel() - 3
+        if body <= 0 or body % trie_count != 0 or body // trie_count > table_vocab_size:
+            raise ValueError("prefix1_offsets must be [base, stride] + trie_count * stride + 1")
+    elif prefix1_offsets.numel() != table_vocab_size + 1:
+        raise ValueError("prefix1_offsets must contain table_vocab_size + 1 entries")
     if prefix2_value_offsets.numel() != prefix1_pair_keys.numel() + 1:
         raise ValueError("prefix2_value_offsets must contain pair_count + 1 entries")
     _require_cuda_contiguous(

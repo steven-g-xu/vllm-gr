@@ -25,7 +25,7 @@ CONSTRAINT_TABLE_TENSOR_NAMES = (
     "prefix2_value_offsets",
     "prefix2_values",
 )
-MAX_CONSTRAINT_TABLE_BYTES = 512 * 1024 * 1024
+MAX_CONSTRAINT_TABLE_BYTES = 8 * 1024 * 1024 * 1024  # was 512 MiB (policy cap, not layout)
 _VALIDATION_CHUNK_SIZE = 1024 * 1024
 _SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 IntArray: TypeAlias = NDArray[np.signedinteger[Any]]
@@ -40,9 +40,14 @@ def token_id_window(first: IntArray, second: IntArray, third: IntArray) -> tuple
     return start, max(int(ids.max()) for ids in arrays) + 1 - start
 
 
-def trie_row(trie_id: int, vocab_size: int, token_id: int) -> int:
-    """CSR row of a root's first-level token: ``trie_id * V + a``."""
-    return trie_id * vocab_size + token_id
+def trie_row(trie_id: int, vocab_size: int, token_id: int, first_base: int = 0,
+             first_stride: int = 0) -> int:
+    """CSR row of a root's first-level token: ``trie_id * stride + (a - base)``.
+
+    Legacy layout is ``first_base == 0`` and ``first_stride == vocab_size`` (stride 0 means that).
+    """
+    stride = first_stride or vocab_size
+    return trie_id * stride + (token_id - first_base)
 
 
 def trie_pair_key(trie_id: int, vocab_size: int, first: int, second: int) -> int:
@@ -67,6 +72,19 @@ class ConstraintTableMetadata:
     max_prefix2_degree: int
     total_bytes: int
     trie_count: int = 1
+    # Level-0 token window that indexes prefix1_offsets rows; stride 0 == legacy (vocab_size).
+    first_base: int = 0
+    first_stride: int = 0
+
+    @property
+    def row_stride(self) -> int:
+        return self.first_stride or self.vocab_size
+
+    def row(self, trie_id: int, token_id: int) -> int:
+        return trie_row(trie_id, self.vocab_size, token_id, self.first_base, self.first_stride)
+
+    def in_row_window(self, token_id: int) -> bool:
+        return self.first_base <= token_id < self.first_base + self.row_stride
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,12 +334,15 @@ def _pair_keys_match(
     pair_keys: NDArray[np.int64],
     vocab_size: int,
     trie_id: int = 0,
+    first_base: int = 0,
+    first_stride: int = 0,
 ) -> bool:
     for token_value in first:
-        token_id = trie_row(trie_id, vocab_size, int(token_value))
+        token_id = trie_row(trie_id, vocab_size, int(token_value), first_base, first_stride)
         begin = int(offsets[token_id])
         end = int(offsets[token_id + 1])
-        base = token_id * vocab_size
+        # pair key is trie_id * V^2 + a * V + b, independent of the row layout
+        base = (trie_id * vocab_size + int(token_value)) * vocab_size
         for start in range(begin, end, _VALIDATION_CHUNK_SIZE):
             stop = min(end, start + _VALIDATION_CHUNK_SIZE)
             expected = values[start:stop].astype(np.int64)
@@ -380,6 +401,8 @@ def validate_constraint_table(table: ConstraintTable) -> None:
         root_offsets=table.root_offsets,
         vocab_size=metadata.vocab_size,
         trie_count=metadata.trie_count,
+        first_base=metadata.first_base,
+        first_stride=metadata.first_stride,
     )
     if metadata.max_prefix1_degree != derived1:
         raise ValueError(
@@ -406,6 +429,8 @@ def validate_csr_tables(
     trie_count: int,
     require_positive_prefix2: bool = True,
     require_sorted_prefix2: bool = True,
+    first_base: int = 0,
+    first_stride: int = 0,
 ) -> tuple[int, int]:
     """Validate the six-table CSR layout and return the derived max degrees.
 
@@ -431,9 +456,12 @@ def validate_csr_tables(
         raise ValueError("first_token_offsets must cover first_token_ids")
     _validate_offsets(root_offsets, "first_token_offsets", require_positive=False)
 
-    if offsets1.shape != (trie_count * vocab_size + 1,):
+    stride = first_stride or vocab_size
+    if first_base < 0 or first_base + stride > vocab_size:
+        raise ValueError("first-token row window must lie inside the vocabulary")
+    if offsets1.shape != (trie_count * stride + 1,):
         raise ValueError(
-            f"prefix1_offsets must have shape (trie_count * vocab_size + 1,), got {offsets1.shape}"
+            f"prefix1_offsets must have shape (trie_count * row_stride + 1,), got {offsets1.shape}"
         )
     if int(offsets1[0]) != 0 or int(offsets1[-1]) != len(values1):
         raise ValueError("prefix1_offsets must start at zero and end at prefix1_values size")
@@ -461,18 +489,20 @@ def validate_csr_tables(
         raise ValueError("first_token_ids must be non-empty")
     if values1.size and not _values_increase_within_buckets(values1, offsets1):
         raise ValueError("prefix1_values must be strictly increasing within each bucket")
+    if first.size and (int(first.min()) < first_base or int(first.max()) >= first_base + stride):
+        raise ValueError("first_token_ids fall outside the first-token row window")
     for trie_id in range(trie_count):
         root_first = first[root_offsets[trie_id] : root_offsets[trie_id + 1]]
         if root_first.size == 0 or not _is_strictly_increasing(root_first):
             raise ValueError("first_token_ids must be non-empty and strictly increasing per root")
-        root_rows = offsets1[
-            trie_row(trie_id, vocab_size, 0) : trie_row(trie_id + 1, vocab_size, 0) + 1
-        ]
-        if not _active_tokens_match(root_first, root_rows):
+        root_rows = offsets1[trie_id * stride : (trie_id + 1) * stride + 1]
+        if not _active_tokens_match(root_first - first_base, root_rows):
             raise ValueError(
                 "first_token_ids must exactly match prefix1_offsets tokens with positive degree"
             )
-        if not _pair_keys_match(root_first, offsets1, values1, pair_keys, vocab_size, trie_id):
+        if not _pair_keys_match(
+            root_first, offsets1, values1, pair_keys, vocab_size, trie_id, first_base, stride
+        ):
             raise ValueError(
                 "prefix1_pair_keys must equal trie_id * vocab_size**2 + a_id * vocab_size + b_id"
             )

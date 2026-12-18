@@ -94,7 +94,7 @@ def readiness_cases(
 
     first = table.first_token_ids[table.root_offsets[trie_id] : table.root_offsets[trie_id + 1]]
     a = int(first[0])
-    row = trie_row(trie_id, table.metadata.vocab_size, a)
+    row = table.metadata.row(trie_id, a)
     begin1 = int(table.prefix1_offsets[row])
     end1 = int(table.prefix1_offsets[row + 1])
     if end1 <= begin1:  # Defensive: canonical validation already guarantees this.

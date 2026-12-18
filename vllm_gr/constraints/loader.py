@@ -226,16 +226,28 @@ def _upload_cuda_backend(
         table.metadata.max_prefix1_degree,
         table.metadata.max_prefix2_degree,
     )
+    # device readiness costs ~60 ms per trie (3 kernel launches + host checks); at 87,796
+    # tries that is ~90 min of startup. Verify a deterministic sample instead of every trie.
+    _tc = table.metadata.trie_count
+    _ids = (range(_tc) if _tc <= 64 else sorted({*range(16), *range(_tc - 16, _tc),
+                                                  *(i * (_tc - 1) // 31 for i in range(32))}))
     cases = tuple(
         case
-        for trie_id in range(table.metadata.trie_count)
+        for trie_id in _ids
         for case in readiness_cases(table, max_top_k, trie_id)
     )
     device_tables: dict[str, torch.Tensor] = {}
     backend: CUDAConstraintBackend | None = None
     try:
         for name in CONSTRAINT_TABLE_TENSOR_NAMES:
-            device_tables[name] = _upload_table_tensor(getattr(table, name), device)
+            host = getattr(table, name)
+            if name == "prefix1_offsets" and table.metadata.trie_count > 1:
+                # device ABI: [first_base, first_stride, offsets...] so the kernel reads the
+                # row geometry without a signature change (single-trie tables are unchanged).
+                host = np.concatenate(
+                    [np.asarray([table.metadata.first_base, table.metadata.row_stride], np.int32), host]
+                )
+            device_tables[name] = _upload_table_tensor(host, device)
         if table.metadata.trie_count > 1:
             device_tables["first_token_offsets"] = _upload_table_tensor(table.root_offsets, device)
         constraint_readiness.synchronize(device)
