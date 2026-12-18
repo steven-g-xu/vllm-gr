@@ -175,6 +175,9 @@ class GRStageMetadata:
     # the existing single-row representation used by V1 and V2 runners.
     # None means block IDs were not published.
     kv_blocks: tuple[tuple[int, ...], ...] | None = None
+    # Hybrid models only: one row per request holding the first block id of every
+    # KV cache group, with the prompt-end recurrent-state block in state groups.
+    state_blocks: tuple[tuple[int, ...], ...] | None = None
     # The batch is formed by the caller and remains ordered and immutable for
     # the complete session. B=1 keeps the original representation.
     request_ids: tuple[str, ...] = ()
@@ -239,6 +242,7 @@ STAGE_FIELDS = (
     "session_init",
     "execution_capacity",
     "kv_blocks",
+    "state_blocks",
 )
 _session_fields = attrgetter(*SESSION_FIELDS)
 

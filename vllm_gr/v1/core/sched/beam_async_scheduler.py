@@ -15,6 +15,11 @@ from vllm.v1.core.sched.interface import PauseState
 
 from vllm_gr.config.execution import validate_gr_execution_config
 from vllm_gr.user_kv import USER_KV_EXTRA_ARG
+from vllm_gr.v1.worker.hybrid import (
+    attention_block_size,
+    attention_group_index,
+    state_group_indices,
+)
 from vllm_gr.v1.beam.batch_contracts import (
     ADMISSION_REJECTED_CODE,
     PREFILL_BUDGET_EXCEEDED_CODE,
@@ -192,10 +197,14 @@ def _first_prefill_cache_pins(
 ) -> tuple[KVCacheBlock, ...] | None:
     """Reject a batch that cannot fit, or return None while resources are busy."""
     manager = scheduler.kv_cache_manager
-    if manager.num_kv_cache_groups != 1:
-        raise GRAdmissionError("Beam scheduling requires exactly one native KV cache group")
+    try:
+        attention = attention_group_index(manager.kv_cache_config)
+    except ValueError as error:
+        raise GRAdmissionError(str(error)) from error
+    # Hybrid models add one recurrent-state block per request and state group.
+    state_blocks = len(state_group_indices(manager.kv_cache_config))
     pool = manager.block_pool
-    block_size = scheduler.block_size
+    block_size = attention_block_size(manager.kv_cache_config)
     running_ids = {request.request_id for request in scheduler.running}
     holding_ids = running_ids | {request.request_id for request in scheduler.kv_holding_waiting}
     pin_blocks: dict[int, KVCacheBlock] = {}
@@ -206,10 +215,12 @@ def _first_prefill_cache_pins(
         request = scheduler.requests[request_id]
         extent = cdiv(request.num_prompt_tokens + owner.max_decode_steps, block_size)
         if request_id in holding_ids:
-            blocks = manager.get_blocks(request_id).blocks[0]
-            held = [block.block_id for block in blocks[:extent] if not block.is_null]
+            held = []
+            for index, group_blocks in enumerate(manager.get_blocks(request_id).blocks):
+                limit = extent if index == attention else len(group_blocks)
+                held.extend(b.block_id for b in group_blocks[:limit] if not b.is_null)
             held_block_ids.update(held)
-            new_blocks += extent - len(held)
+            new_blocks += extent + state_blocks - len(held)
             prefill_tokens += max(0, request.num_prompt_tokens - request.num_computed_tokens)
             continue
         hit_tokens = 0
@@ -226,7 +237,7 @@ def _first_prefill_cache_pins(
             hit_blocks = cached[0]
         for block in hit_blocks:
             pin_blocks[block.block_id] = block
-        new_blocks += extent - hit_tokens // block_size
+        new_blocks += extent + state_blocks - hit_tokens // block_size
         prefill_tokens += request.num_prompt_tokens - hit_tokens
 
     budget = _prefill_token_budget(scheduler)
@@ -785,12 +796,18 @@ def attach_gr_stage_metadata(
     prompt_tokens = tuple(int(request.num_prompt_tokens) for request in native_requests)
     manager = getattr(scheduler, "kv_cache_manager", None)
     kv_blocks: tuple[tuple[int, ...], ...] | None = None
+    # Hybrid models: per request, the first block of every KV cache group (the
+    # prompt-end recurrent-state block of each state group, 0 for attention).
+    state_blocks: tuple[tuple[int, ...], ...] | None = None
     if manager is not None:
         # Scheduler owns the native block refcounts. Python references in a
         # Worker cannot prevent block reuse after abort or preemption.
         touched: list[Any] = []
         lease_groups: list[tuple[Any, ...]] = []
         block_rows: list[tuple[int, ...]] = []
+        state_rows: list[tuple[int, ...]] = []
+        state_groups = state_group_indices(manager.kv_cache_config)
+        attention = attention_group_index(manager.kv_cache_config) if state_groups else 0
         for request_id in request_ids:
             kv = manager.get_blocks(request_id)
             for group in kv.blocks:
@@ -799,7 +816,22 @@ def attach_gr_stage_metadata(
             # Only one uniform KV group can be represented as one row per
             # request. Keep the lease for every group even when publication is
             # unavailable; the Worker rejects unsupported multi-group GR.
-            if len(kv.blocks) == 1:
+            if state_groups:
+                # Attention rows keep their single-group representation; state
+                # groups contribute one block id each. The state block id must
+                # be live, i.e. never the null block.
+                per_group = kv.get_block_ids()
+                block_rows.append(tuple(per_group[attention]))
+                firsts = []
+                for index, ids in enumerate(per_group):
+                    if index in state_groups:
+                        if stage_index > 0 and (not ids or ids[0] <= 0):
+                            raise RuntimeError("hybrid Beam request has no recurrent state block")
+                        firsts.append(int(ids[0]) if ids else 0)
+                    else:
+                        firsts.append(0)
+                state_rows.append(tuple(firsts))
+            elif len(kv.blocks) == 1:
                 block_ids = getattr(kv, "get_block_ids", None)
                 if callable(block_ids):
                     groups = block_ids()
@@ -814,6 +846,8 @@ def attach_gr_stage_metadata(
                     )
         if len(block_rows) == len(request_ids):
             kv_blocks = tuple(block_rows)
+        if state_rows and len(state_rows) == len(request_ids):
+            state_blocks = tuple(state_rows)
         if touched:
             manager.block_pool.touch(touched)
             session._kv_dispatch_leases[dispatch_id] = tuple(lease_groups)
@@ -834,6 +868,7 @@ def attach_gr_stage_metadata(
         owner_generation=session.owner_generation,
         execution_capacity=scheduler._gr_execution_capacity,
         kv_blocks=kv_blocks,
+        state_blocks=state_blocks,
         request_ids=request_ids,
         num_prompt_tokens_by_request=prompt_tokens,
         user_kv_cached_tokens=user_kv.computed_tokens if user_kv is not None else None,
